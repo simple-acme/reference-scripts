@@ -795,6 +795,30 @@ function Ensure-CertOnServerExchange {
     }
 }
 
+# Post-deployment validation: the new thumbprint must exist, be Valid, and be
+# SMTP-enabled on a server. An equal connector TLS identity string is NOT
+# proof of a completed transition - successive Let's Encrypt certificates
+# share the same <I>issuer<S>subject while the thumbprint changes.
+function Test-CertDeploymentOnServer {
+    param([string]$Server, [string]$Thumb)
+    $serverCert = $null
+    try {
+        $serverCert = Get-ExchangeCertificate -Server $Server -Thumbprint $Thumb -ErrorAction Stop
+    } catch {
+        Write-Log "Thumbprint $Thumb not found on server '$Server': $($_.Exception.Message)" 'ERROR'
+        return $false
+    }
+    if ($serverCert.Status -ne 'Valid') {
+        Write-Log "Certificate $Thumb is not valid on server '$Server' (Status: $($serverCert.Status))" 'ERROR'
+        return $false
+    }
+    if ("$($serverCert.Services)" -notmatch 'SMTP') {
+        Write-Log "Certificate $Thumb is not SMTP-enabled on server '$Server' (Services: $($serverCert.Services))" 'ERROR'
+        return $false
+    }
+    return $true
+}
+
 # =====================================================================
 # 7. VERIFY HELPERS
 # =====================================================================
@@ -1272,27 +1296,28 @@ function Invoke-ImportStage {
         Write-Log "Enabling services (local): $services"
         Enable-ExchangeCertificate -Thumbprint $thumb -Services $services -Force | Out-Null
 
+        # Deployment health flag: any material hybrid/connector/transition
+        # failure flips this to $false and the run reports failure (exit 1)
+        # instead of claiming success.
+        $deploymentHealthy = $true
+
         # Hybrid & Connectors
         if ($hybridEnabled) {
             try {
-                $currentHybrid = $null
-                try { $currentHybrid = Get-HybridConfiguration -ErrorAction Stop } catch {}
-                $needsHybrid = $true
-                if ($currentHybrid -and $currentHybrid.TlsCertificateName) {
-                    if ($currentHybrid.TlsCertificateName -ieq $tlsName) { $needsHybrid = $false; Write-Log "HybridConfiguration already set. Skipping." }
+                # Always (re)apply and verify: an equal <I>issuer<S>subject
+                # string does NOT prove the new thumbprint took over.
+                Write-Log "Applying HybridConfiguration -TlsCertificateName: $tlsName"
+                Set-HybridConfiguration -TlsCertificateName $tlsName -ErrorAction Stop
+                Start-Sleep -Seconds 1
+                $post = Get-HybridConfiguration -ErrorAction Stop
+                $postVal = if ($post.TlsCertificateName) { $post.TlsCertificateName } else { '<null>' }
+                if ($postVal -ine $tlsName) {
+                    throw "HybridConfiguration verification failed (expected '$tlsName', found '$postVal')"
                 }
-                if ($needsHybrid) {
-                    Write-Log "Setting HybridConfiguration -TlsCertificateName to: $tlsName"
-                    Set-HybridConfiguration -TlsCertificateName $tlsName -ErrorAction Stop
-                    Start-Sleep -Seconds 1
-                    try {
-                        $post = Get-HybridConfiguration -ErrorAction Stop
-                        $postVal = if ($post.TlsCertificateName) { $post.TlsCertificateName } else { '<null>' }
-                        if ($postVal -ieq $tlsName) { Write-Log "HybridConfiguration verification successful." 'DEBUG' }
-                    } catch {}
-                }
+                Write-Log "HybridConfiguration TLS identity verified." 'DEBUG'
             } catch {
-                Write-Log "Set-HybridConfiguration failed: $($_.Exception.Message)" 'WARN'
+                Write-Log "Set-HybridConfiguration failed: $($_.Exception.Message)" 'ERROR'
+                $deploymentHealthy = $false
             }
 
             # Send Connectors
@@ -1331,13 +1356,33 @@ function Invoke-ImportStage {
                             if (-not $ok) { $missing += $srv }
                         }
                     }
+                    if ($missing.Count -gt 0) {
+                        Write-Log ("Send Connector '{0}': new certificate {1} could not be installed on: {2}" -f $sc.Name, $thumb, ($missing -join ', ')) 'ERROR'
+                        $deploymentHealthy = $false
+                    }
 
-                    if ($currentTls -and ($currentTls -ieq $tlsName)) {
-                        Write-Log ("Send Connector '{0}': TLS already set. Skipping." -f $sc.Name)
-                    } else {
-                        $oldShown = if ($null -ne $currentTls -and $currentTls -ne "") { $currentTls } else { "<null>" }
-                        Write-Log ("Updating Send Connector '{0}' -TlsCertificateName (old='{1}' -> new='{2}')" -f $sc.Name, $oldShown, $tlsName)
-                        try { $sc | Set-SendConnector -TlsCertificateName $tlsName -ErrorAction Stop } catch { Write-Log ("Set-SendConnector '{0}' failed: {1}" -f $sc.Name, $_.Exception.Message) 'WARN' }
+                    # The new thumbprint must be present, Valid and SMTP-enabled
+                    # on EVERY source transport server before the old certificate
+                    # is removed anywhere.
+                    foreach ($srv in $srcServers) {
+                        if (-not (Test-CertDeploymentOnServer -Server $srv -Thumb $thumb)) { $deploymentHealthy = $false }
+                    }
+
+                    # Always (re)apply and verify the connector TLS identity: a
+                    # matching <I>issuer<S>subject string is NOT proof that the
+                    # new thumbprint replaced the old certificate.
+                    $oldShown = if ($null -ne $currentTls -and $currentTls -ne "") { $currentTls } else { "<null>" }
+                    Write-Log ("Applying Send Connector '{0}' TLS identity (old='{1}' -> new='{2}')" -f $sc.Name, $oldShown, $tlsName)
+                    try {
+                        $sc | Set-SendConnector -TlsCertificateName $tlsName -ErrorAction Stop
+                        $verified = Get-SendConnector -Identity $sc.Identity -ErrorAction Stop
+                        if ($verified.TlsCertificateName -ine $tlsName) {
+                            throw "verification failed (expected '$tlsName', found '$($verified.TlsCertificateName)')"
+                        }
+                        Write-Log ("Send Connector '{0}' TLS identity verified." -f $sc.Name) 'DEBUG'
+                    } catch {
+                        Write-Log ("Set-SendConnector '{0}' failed: {1}" -f $sc.Name, $_.Exception.Message) 'ERROR'
+                        $deploymentHealthy = $false
                     }
                 }
             }
@@ -1349,18 +1394,28 @@ function Invoke-ImportStage {
                 foreach ($rc in $rcs) {
                     $rcCurrent = $null
                     try { $rcCurrent = $rc.TlsCertificateName } catch {}
-                    if ($rcCurrent -and ($rcCurrent -ieq $tlsName)) {
-                        Write-Log ("Receive Connector '{0}': TLS already set. Skipping." -f $rc.Name)
-                    } else {
-                        $oldRCShown = if ($null -ne $rcCurrent -and $rcCurrent -ne "") { $rcCurrent } else { "<null>" }
-                        Write-Log ("Updating Receive Connector '{0}' -TlsCertificateName (old='{1}' -> new='{2}')" -f $rc.Name, $oldRCShown, $tlsName)
-                        try { $rc | Set-ReceiveConnector -TlsCertificateName $tlsName -ErrorAction Stop } catch { Write-Log ("Set-ReceiveConnector '{0}' failed: {1}" -f $rc.Name, $_.Exception.Message) 'WARN' }
+                    # Always (re)apply and verify (thumbprint-change safe).
+                    $oldRCShown = if ($null -ne $rcCurrent -and $rcCurrent -ne "") { $rcCurrent } else { "<null>" }
+                    Write-Log ("Applying Receive Connector '{0}' TLS identity (old='{1}' -> new='{2}')" -f $rc.Name, $oldRCShown, $tlsName)
+                    try {
+                        $rc | Set-ReceiveConnector -TlsCertificateName $tlsName -ErrorAction Stop
+                        $verifiedRc = Get-ReceiveConnector -Identity $rc.Identity -ErrorAction Stop
+                        if ($verifiedRc.TlsCertificateName -ine $tlsName) {
+                            throw "verification failed (expected '$tlsName', found '$($verifiedRc.TlsCertificateName)')"
+                        }
+                        Write-Log ("Receive Connector '{0}' TLS identity verified." -f $rc.Name) 'DEBUG'
+                    } catch {
+                        Write-Log ("Set-ReceiveConnector '{0}' failed: {1}" -f $rc.Name, $_.Exception.Message) 'ERROR'
+                        $deploymentHealthy = $false
                     }
                 }
             } catch { Write-Log "ReceiveConnector query failed: $($_.Exception.Message)" 'WARN' }
         }
 
-        # Cleanup Old Certs
+        # Cleanup Old Certs - only after a fully validated transition.
+        if ($cleanupEnabled -and -not $deploymentHealthy) {
+            throw "Certificate cleanup skipped because connector deployment did not fully validate (see ERROR lines above). The new certificate is imported, but the Exchange connector transition is incomplete; resolve the errors and re-run before removing older certificates."
+        }
         if ($cleanupEnabled) {
             Write-Log "Removing older Exchange certificates matching subject (excluding $thumb)"
             try {
@@ -1392,19 +1447,41 @@ function Invoke-ImportStage {
                 $toRemove = @($toRemove | Select-Object -Unique)
                 if ($toRemove -and $toRemove.Count -gt 0) {
                     Write-Log ("Cleanup: removing {0} older certificate(s)" -f $toRemove.Count)
-                    $toRemove | ForEach-Object {
-                        try { $_ | Remove-ExchangeCertificate -Confirm:$false; Write-Log ("Removed older cert {0}" -f $_.Thumbprint) }
-                        catch { Write-Log ("Failed to remove cert {0}: {1}" -f $_.Thumbprint, $_.Exception.Message) 'WARN' }
+                    $failedRemovals = @()
+                    foreach ($oldCert in $toRemove) {
+                        try {
+                            Remove-ExchangeCertificate -Thumbprint $oldCert.Thumbprint -Confirm:$false -ErrorAction Stop
+                            Write-Log ("Removed older cert {0}" -f $oldCert.Thumbprint)
+                        } catch {
+                            Write-Log ("Failed to remove older cert {0}: {1}" -f $oldCert.Thumbprint, $_.Exception.Message) 'ERROR'
+                            $failedRemovals += $oldCert.Thumbprint
+                        }
+                    }
+                    if ($failedRemovals.Count -gt 0) {
+                        # Removal of the old certificate is the final validation of
+                        # a completed transition. Exchange refusing removal
+                        # (typically because a Send Connector still tags it) means
+                        # the transition is incomplete - never bypass that
+                        # protection; fix the connector TLS identities instead.
+                        $deploymentHealthy = $false
+                        Write-Log ("Old-certificate removal refused for {0} certificate(s): {1}. Exchange is protecting mail flow - a connector still references the old certificate. Fix the connector TLS identities, then re-run." -f $failedRemovals.Count, ($failedRemovals -join ', ')) 'ERROR'
                     }
                 } else {
                     Write-Log "Cleanup: no older matching certificates found."
                 }
-            } catch { Write-Log "Cleanup failed: $($_.Exception.Message)" 'WARN' }
+            } catch {
+                Write-Log "Cleanup failed: $($_.Exception.Message)" 'ERROR'
+                $deploymentHealthy = $false
+            }
         }
 
         if ($restartIIS) {
             Write-Log "Restarting IIS"
             iisreset /noforce | Out-Null
+        }
+
+        if (-not $deploymentHealthy) {
+            throw "Certificate imported, but Exchange connector deployment was incomplete - see ERROR lines above. This run must be treated as failed, not as a clean completion."
         }
 
         Write-Log "Import/Configure completed successfully."
