@@ -819,6 +819,92 @@ function Test-CertDeploymentOnServer {
     return $true
 }
 
+# Controlled legacy-certificate transition. Exchange refuses to remove a
+# certificate that is still bound to a connector: when the new certificate
+# has the SAME <I>issuer<S>subject string, reapplying -TlsCertificateName
+# can leave the binding resolving to the OLD thumbprint, and Remove-
+# ExchangeCertificate fails with "Removing and replacing certificates from
+# Send Connector would break the mail flow". The known-good remediation is:
+#   1) stop the transport services,
+#   2) clear the connector bindings (-TlsCertificateName $null),
+#   3) remove the old certificate,
+#   4) re-bind the connectors to the new certificate,
+#   5) restart the transport services.
+# Services are restarted in a finally block so mail flow is never left down,
+# even if a step fails mid-transition. Returns $true on success.
+function Invoke-ConnectorCertTransition {
+    param(
+        [string]$OldThumb,
+        [string]$NewThumb,
+        [string]$TlsName,
+        [object[]]$SendConnectors = @(),
+        [object[]]$ReceiveConnectors = @()
+    )
+
+    # Tolerate null/undefined connector lists (e.g. hybrid updates disabled)
+    if ($null -eq $SendConnectors)    { $SendConnectors = @() }
+    if ($null -eq $ReceiveConnectors) { $ReceiveConnectors = @() }
+
+    $svcNames = @('MSExchangeTransport', 'MSExchangeFrontEndTransport')
+    $svcStates = @{}
+    foreach ($svc in $svcNames) {
+        try { $svcStates[$svc] = (Get-Service -Name $svc -ErrorAction Stop).Status } catch { $svcStates[$svc] = $null }
+    }
+
+    try {
+        foreach ($svc in $svcNames) {
+            if ($svcStates[$svc] -eq 'Running') {
+                Write-Log "Stopping service $svc for controlled certificate transition" 'WARN'
+                Stop-Service -Name $svc -Force -ErrorAction Stop
+            }
+        }
+
+        # 1) Clear the connector bindings so the old certificate is released
+        foreach ($sc in $SendConnectors) {
+            try { $sc | Set-SendConnector -TlsCertificateName $null -ErrorAction Stop }
+            catch { throw "Failed to clear TLS binding on Send Connector '$($sc.Name)': $($_.Exception.Message)" }
+        }
+        foreach ($rc in $ReceiveConnectors) {
+            try { $rc | Set-ReceiveConnector -TlsCertificateName $null -ErrorAction Stop }
+            catch { throw "Failed to clear TLS binding on Receive Connector '$($rc.Name)': $($_.Exception.Message)" }
+        }
+        Write-Log "Connector TLS bindings cleared."
+
+        # 2) Remove the old certificate (now unbound)
+        Remove-ExchangeCertificate -Thumbprint $OldThumb -Confirm:$false -ErrorAction Stop
+        Write-Log "Removed older cert $OldThumb (after clearing connector bindings)"
+
+        # 3) Re-bind the connectors to the new certificate and verify
+        foreach ($sc in $SendConnectors) {
+            $sc | Set-SendConnector -TlsCertificateName $TlsName -ErrorAction Stop
+            $verified = Get-SendConnector -Identity $sc.Identity -ErrorAction Stop
+            if ($verified.TlsCertificateName -ine $TlsName) {
+                throw "Send Connector '$($sc.Name)' rebinding verification failed"
+            }
+        }
+        foreach ($rc in $ReceiveConnectors) {
+            $rc | Set-ReceiveConnector -TlsCertificateName $TlsName -ErrorAction Stop
+            $verifiedRc = Get-ReceiveConnector -Identity $rc.Identity -ErrorAction Stop
+            if ($verifiedRc.TlsCertificateName -ine $TlsName) {
+                throw "Receive Connector '$($rc.Name)' rebinding verification failed"
+            }
+        }
+        Write-Log "Connector TLS identities re-bound to the new certificate ($NewThumb)."
+        return $true
+    } catch {
+        Write-Log "Controlled certificate transition failed: $($_.Exception.Message)" 'ERROR'
+        return $false
+    } finally {
+        # Services are ALWAYS restarted - never leave transport stopped.
+        foreach ($svc in $svcNames) {
+            if ($svcStates[$svc] -eq 'Running') {
+                try { Start-Service -Name $svc -ErrorAction Stop; Write-Log "Restarted service $svc" }
+                catch { Write-Log "Failed to restart service $svc - start it manually: $($_.Exception.Message)" 'ERROR' }
+            }
+        }
+    }
+}
+
 # =====================================================================
 # 7. VERIFY HELPERS
 # =====================================================================
@@ -1453,7 +1539,17 @@ function Invoke-ImportStage {
                             Remove-ExchangeCertificate -Thumbprint $oldCert.Thumbprint -Confirm:$false -ErrorAction Stop
                             Write-Log ("Removed older cert {0}" -f $oldCert.Thumbprint)
                         } catch {
-                            Write-Log ("Failed to remove older cert {0}: {1}" -f $oldCert.Thumbprint, $_.Exception.Message) 'ERROR'
+                            $removalError = $_.Exception.Message
+                            if ($removalError -match '(?i)tagged with|break the mail flow') {
+                                # Exchange is protecting a connector-bound legacy certificate.
+                                # Run the controlled transition: stop transport -> clear bindings
+                                # -> remove old cert -> re-bind to new cert -> restart transport.
+                                Write-Log ("Removal of {0} refused: certificate is still bound to connector(s). Running controlled transition (brief transport stop)." -f $oldCert.Thumbprint) 'WARN'
+                                $transitioned = Invoke-ConnectorCertTransition -OldThumb $oldCert.Thumbprint -NewThumb $thumb -TlsName $tlsName `
+                                    -SendConnectors $sendConnectorsToUpdate -ReceiveConnectors $rcs
+                                if ($transitioned) { continue }
+                            }
+                            Write-Log ("Failed to remove older cert {0}: {1}" -f $oldCert.Thumbprint, $removalError) 'ERROR'
                             $failedRemovals += $oldCert.Thumbprint
                         }
                     }
@@ -1464,7 +1560,7 @@ function Invoke-ImportStage {
                         # the transition is incomplete - never bypass that
                         # protection; fix the connector TLS identities instead.
                         $deploymentHealthy = $false
-                        Write-Log ("Old-certificate removal refused for {0} certificate(s): {1}. Exchange is protecting mail flow - a connector still references the old certificate. Fix the connector TLS identities, then re-run." -f $failedRemovals.Count, ($failedRemovals -join ', ')) 'ERROR'
+                        Write-Log ("Old-certificate removal refused for {0} certificate(s): {1}. Even the controlled transition (stop transport, clear bindings, remove, re-bind) failed - check the connector states manually before re-running." -f $failedRemovals.Count, ($failedRemovals -join ', ')) 'ERROR'
                     }
                 } else {
                     Write-Log "Cleanup: no older matching certificates found."
