@@ -71,6 +71,7 @@ param(
 	[string]$ReceiveConnectorName = "$($env:COMPUTERNAME)\Default Frontend $($env:COMPUTERNAME)",
 	[Parameter(Position=2,Mandatory=$false)]
 	[string]$SendConnectorName = '*Outbound to Office 365*',
+	[Switch]$UseEdgeTransportServer,
 	[Parameter(Position=3,Mandatory=$false)]
 	[switch]$DebugOn
 )
@@ -229,6 +230,12 @@ if (-NOT (Get-PSSession | Where-Object ConfigurationName -EQ "Microsoft.Exchange
 
 # Test if all required Cmdlets are there
 $RequiredCmdlets = @("Enable-ExchangeCertificate", "Get-ExchangeCertificate", "Get-SendConnector", "Set-SendConnector", "Get-ReceiveConnector", "Set-ReceiveConnector", "Set-HybridConfiguration")
+if ($EdgeTransportServer)
+{
+	# Add the "Start-EdgeSynchronization" cmdlet to the list of required cmdlets if the EdgeTransportServer switch is set.
+	$RequiredCmdlets += @("Start-EdgeSynchronization")
+}
+
 foreach ($Cmdlet in $RequiredCmdlets)
 {
 	$Command = Get-Command $Cmdlet -errorAction SilentlyContinue
