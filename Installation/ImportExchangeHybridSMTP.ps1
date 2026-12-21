@@ -467,6 +467,6 @@ Catch
 	Throw
 }
 
-Write-LogFile -Message "New certificate with thumbprint $($NewCertThumbprint) has been successfully imported into Exchange services and enabled for SMTP."
+Write-LogFile -Message "New certificate with thumbprint $($NewCertThumbprint) has been successfully imported into Exchange servers and enabled for SMTP."
 Write-LogFile -Message "Send/receive connectors and hybrid configuration object have been updated with the new certificate string $($TLSCertName)."
 Write-LogFile -Message "$($ExistingCertificates.count) existing certificate(s) have been removed."
